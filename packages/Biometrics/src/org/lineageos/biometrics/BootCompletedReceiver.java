@@ -15,8 +15,10 @@ public class BootCompletedReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
-            Log.i(TAG, "Boot completed: starting SamsungBiometricService");
+        String action = intent != null ? intent.getAction() : null;
+        if (Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)
+                || Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+            Log.i(TAG, action + ": starting SamsungBiometricService");
 
             Intent serviceIntent = new Intent(context, BiometricService.class);
             context.startService(serviceIntent);
