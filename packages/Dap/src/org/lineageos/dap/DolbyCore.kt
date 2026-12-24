@@ -75,6 +75,9 @@ object DolbyCore {
     }
 
     fun setEnabled(enabled: Boolean) {
+        if (enabled) {
+            setProfile(getProfile())
+        }
         audioEffect?.enabled = enabled
     }
 
