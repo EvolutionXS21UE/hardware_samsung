@@ -362,9 +362,13 @@ public class BiometricService extends Service
         switch (displayState) {
             case Display.STATE_ON:
             case Display.STATE_VR:
-                // Screen on — enable fast mode only when a biometric
-                // operation is active (enrolling, keyguard auth, or BP auth)
-                if (mBiometricState != BIO_STATE_IDLE) {
+                // Screen on — enable fast mode when a biometric operation is
+                // active (enrolling, keyguard auth, or BP auth), or while
+                // keyguard is locked (covers the boot/restart race where
+                // Keyguard starts authenticate() before BioStateListener is
+                // registered, since registerBiometricStateListener does not
+                // replay the current state).
+                if (mBiometricState != BIO_STATE_IDLE || isKeyguardLocked()) {
                     return FodState.SCREEN_ON_FAST;
                 }
                 return FodState.DISABLED;
@@ -633,16 +637,27 @@ public class BiometricService extends Service
         return (display != null) ? display.getState() : Display.STATE_UNKNOWN;
     }
 
+    private boolean isKeyguardLocked() {
+        return mKeyguardManager != null && mKeyguardManager.isKeyguardLocked();
+    }
+
     /**
      * Read the Screen-Off UDFPS setting for the current user.
-     * Defaults to OFF (0) if not explicitly set.
+     * Uses the same default as Settings when it was never set.
      */
     private boolean isScreenOffUdfpsEnabled() {
-        return Settings.Secure.getIntForUser(
-                getContentResolver(),
-                SETTING_SCREEN_OFF_UDFPS,
-                0 /* default off */,
-                UserHandle.USER_CURRENT) != 0;
+        final boolean defEnabled = getResources().getBoolean(
+                com.android.internal.R.bool.config_screen_off_udfps_default_on);
+        try {
+            return Settings.Secure.getIntForUser(
+                    getContentResolver(),
+                    SETTING_SCREEN_OFF_UDFPS,
+                    defEnabled ? 1 : 0,
+                    UserHandle.USER_CURRENT) != 0;
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to read screen-off UDFPS setting, using default=" + defEnabled, e);
+            return defEnabled;
+        }
     }
 
     // ========================================================================
