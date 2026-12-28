@@ -49,6 +49,10 @@ UsbGadget::UsbGadget() {
     }
 }
 
+UsbGadget::~UsbGadget() {
+    stopMonitor();
+}
+
 void currentFunctionsAppliedCallback(bool functionsApplied, void* payload) {
     UsbGadget* gadget = (UsbGadget*)payload;
     gadget->mCurrentUsbFunctionsApplied = functionsApplied;
@@ -102,17 +106,13 @@ ScopedAStatus UsbGadget::getUsbSpeed(const shared_ptr<IUsbGadgetCallback>& callb
     return ScopedAStatus::ok();
 }
 
-Status UsbGadget::tearDownGadget() {
-    if (Status(resetGadget()) != Status::SUCCESS) {
-        return Status::ERROR;
+void UsbGadget::stopMonitor() {
+    if (mMonitorFfs) {
+        // Join the old watcher before touching configfs. An endpoint arriving
+        // late can otherwise pull the old gadget back up during an AOA switch.
+        mMonitorFfs->reset();
+        mMonitorFfs.reset();
     }
-
-    if (monitorFfs.isMonitorRunning()) {
-        monitorFfs.reset();
-    } else {
-        ALOGI("mMonitor not running");
-    }
-    return Status::SUCCESS;
 }
 
 static Status validateAndSetVidPid(int64_t functions) {
@@ -246,19 +246,31 @@ ScopedAStatus UsbGadget::reset(const shared_ptr<IUsbGadgetCallback>& callback,
     return ScopedAStatus::ok();
 }
 
-Status UsbGadget::setupFunctions(long functions, const shared_ptr<IUsbGadgetCallback>& callback,
-                                 uint64_t timeout, int64_t in_transactionId) {
+Status UsbGadget::setupFunctions(long functions, bool waitForPullUp, uint64_t timeout) {
+    if (functions == GadgetFunction::NONE) {
+        mCurrentUsbFunctionsApplied = true;
+        return Status::SUCCESS;
+    }
+
+    Status status = validateAndSetVidPid(functions);
+    if (status != Status::SUCCESS) {
+        return status;
+    }
+
+    // A previous MonitorFfs can still remember a completed UDC write.
+    // Each configuration needs its own endpoint watches and pull-up state.
+    auto monitor = std::make_unique<MonitorFfs>(kGadgetName);
     bool ffsEnabled = false;
     int i = 0;
 
-    if (Status(addGenericAndroidFunctions(&monitorFfs, functions, &ffsEnabled, &i)) !=
+    if (Status(addGenericAndroidFunctions(monitor.get(), functions, &ffsEnabled, &i)) !=
         Status::SUCCESS) {
         return Status::ERROR;
     }
 
     if ((functions & GadgetFunction::ADB) != 0) {
         ffsEnabled = true;
-        if (Status(addAdb(&monitorFfs, &i)) != Status::SUCCESS) {
+        if (Status(addAdb(monitor.get(), &i)) != Status::SUCCESS) {
             return Status::ERROR;
         }
     }
@@ -276,30 +288,15 @@ Status UsbGadget::setupFunctions(long functions, const shared_ptr<IUsbGadgetCall
             return Status::ERROR;
         }
         mCurrentUsbFunctionsApplied = true;
-        if (callback) {
-            callback->setCurrentUsbFunctionsCb(functions, Status::SUCCESS, in_transactionId);
-        }
         return Status::SUCCESS;
     }
 
-    monitorFfs.registerFunctionsAppliedCallback(&currentFunctionsAppliedCallback, this);
-    // Monitors the ffs paths to pull up the gadget when descriptors are written.
-    // Also takes of the pulling up the gadget again if the userspace process
-    // dies and restarts.
-    monitorFfs.startMonitor();
-
-    if (kDebug) {
-        ALOGI("Mainthread in Cv");
-    }
-
-    if (callback) {
-        bool pullup = monitorFfs.waitForPullUp(timeout);
-        ScopedAStatus ret = callback->setCurrentUsbFunctionsCb(
-                functions, pullup ? Status::SUCCESS : Status::ERROR, in_transactionId);
-        if (!ret.isOk()) {
-            ALOGE("setCurrentUsbFunctionsCb error %s", ret.getDescription().c_str());
-            return Status::ERROR;
-        }
+    mMonitorFfs = std::move(monitor);
+    mMonitorFfs->registerFunctionsAppliedCallback(&currentFunctionsAppliedCallback, this);
+    mMonitorFfs->startMonitor();
+    if (waitForPullUp && !mMonitorFfs->waitForPullUp(timeout)) {
+        // Keep watching for late descriptors until the next request.
+        return Status::ERROR;
     }
     return Status::SUCCESS;
 }
@@ -307,62 +304,26 @@ Status UsbGadget::setupFunctions(long functions, const shared_ptr<IUsbGadgetCall
 ScopedAStatus UsbGadget::setCurrentUsbFunctions(long functions,
                                                 const shared_ptr<IUsbGadgetCallback>& callback,
                                                 int64_t timeout, int64_t in_transactionId) {
-    std::unique_lock<std::mutex> lk(mLockSetCurrentFunction);
-    std::string current_usb_power_operation_mode, current_usb_type;
-    std::string usb_limit_sink_enable;
-
+    std::lock_guard<std::mutex> lk(mLockSetCurrentFunction);
+    stopMonitor();
     mCurrentUsbFunctions = functions;
     mCurrentUsbFunctionsApplied = false;
 
-    // Unlink the gadget and stop the monitor if running.
-    Status status = tearDownGadget();
+    Status status = Status(resetGadget());
+    if (status == Status::SUCCESS) {
+        // Give the host time to observe the disconnect before re-enumeration.
+        usleep(kDisconnectWaitUs);
+        status = setupFunctions(functions, callback != nullptr, timeout);
+    }
+
+    if (callback) {
+        return callback->setCurrentUsbFunctionsCb(functions, status, in_transactionId);
+    }
     if (status != Status::SUCCESS) {
-        goto error;
-    }
-
-    ALOGI("Returned from tearDown gadget");
-
-    // Leave the gadget pulled down to give time for the host to sense disconnect.
-    usleep(kDisconnectWaitUs);
-
-    if (functions == GadgetFunction::NONE) {
-        if (callback == NULL) {
-            return ScopedAStatus::fromServiceSpecificErrorWithMessage(-1, "callback == NULL");
-        }
-        ScopedAStatus ret = callback->setCurrentUsbFunctionsCb(functions, status, in_transactionId);
-        if (!ret.isOk()) {
-            ALOGE("Error while calling setCurrentUsbFunctionsCb %s", ret.getDescription().c_str());
-        }
-        return ScopedAStatus::fromServiceSpecificErrorWithMessage(
-                -1, "Error while calling setCurrentUsbFunctionsCb");
-    }
-
-    status = validateAndSetVidPid(functions);
-
-    if (status != Status::SUCCESS) {
-        goto error;
-    }
-
-    status = setupFunctions(functions, callback, timeout, in_transactionId);
-    if (status != Status::SUCCESS) {
-        goto error;
-    }
-
-    ALOGI("Usb Gadget setcurrent functions called successfully");
-    return ScopedAStatus::ok();
-
-error:
-    ALOGI("Usb Gadget setcurrent functions failed");
-    if (callback == NULL) {
         return ScopedAStatus::fromServiceSpecificErrorWithMessage(
                 -1, "Usb Gadget setcurrent functions failed");
     }
-    ScopedAStatus ret = callback->setCurrentUsbFunctionsCb(functions, status, in_transactionId);
-    if (!ret.isOk()) {
-        ALOGE("Error while calling setCurrentUsbFunctionsCb %s", ret.getDescription().c_str());
-    }
-    return ScopedAStatus::fromServiceSpecificErrorWithMessage(
-            -1, "Error while calling setCurrentUsbFunctionsCb");
+    return ScopedAStatus::ok();
 }
 }  // namespace gadget
 }  // namespace usb

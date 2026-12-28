@@ -31,8 +31,10 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <utils/Log.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -71,18 +73,18 @@ constexpr char kGadgetName[] = GADGET_NAME;
 #ifndef UDC_PATH
 #define UDC_PATH "/sys/class/udc/" GADGET_NAME "/"
 #endif
-static MonitorFfs monitorFfs(kGadgetName);
 
 #define DEVICE "device/"
 #define SPEED_PATH UDC_PATH "current_speed"
 
 struct UsbGadget : public BnUsbGadget {
     UsbGadget();
+    ~UsbGadget() override;
 
     // Makes sure that only one request is processed at a time.
     std::mutex mLockSetCurrentFunction;
-    long mCurrentUsbFunctions;
-    bool mCurrentUsbFunctionsApplied;
+    long mCurrentUsbFunctions = GadgetFunction::NONE;
+    std::atomic<bool> mCurrentUsbFunctionsApplied{false};
     UsbSpeed mUsbSpeed;
 
     ScopedAStatus setCurrentUsbFunctions(long functions,
@@ -101,9 +103,9 @@ struct UsbGadget : public BnUsbGadget {
     ScopedAStatus setVidPid(const char* vid, const char* pid);
 
   private:
-    Status tearDownGadget();
-    Status setupFunctions(long functions, const shared_ptr<IUsbGadgetCallback>& callback,
-                          uint64_t timeout, int64_t in_transactionId);
+    std::unique_ptr<MonitorFfs> mMonitorFfs;
+    void stopMonitor();
+    Status setupFunctions(long functions, bool waitForPullUp, uint64_t timeout);
 };
 
 }  // namespace gadget
