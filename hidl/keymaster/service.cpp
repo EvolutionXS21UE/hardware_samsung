@@ -16,6 +16,8 @@
 
 #define LOG_TAG "android.hardware.keymaster@4.0-service.samsung"
 
+#include <cstdlib>
+
 #include <android-base/logging.h>
 #include <android/hardware/keymaster/4.0/IKeymasterDevice.h>
 #include <hidl/HidlTransportSupport.h>
@@ -38,21 +40,23 @@ IKeymasterDevice* CreateSKeymasterDevice(SecurityLevel securityLevel);
 int main() {
     IKeymasterDevice* keymaster =
             skeymaster::CreateSKeymasterDevice(SecurityLevel::TRUSTED_ENVIRONMENT);
+    if (keymaster == nullptr) {
+        LOG(ERROR) << "Failed to create Samsung TEE Keymaster device";
+        return EXIT_FAILURE;
+    }
 
     configureRpcThreadpool(1, true);
 
-    status_t status = keymaster->registerAsService();
-
+    const status_t status = keymaster->registerAsService();
     if (status != OK) {
-        LOG(ERROR) << "Could not register service for Keymaster HAL";
-        goto shutdown;
+        LOG(ERROR) << "Could not register Keymaster HAL, status " << status;
+        return EXIT_FAILURE;
     }
 
     LOG(INFO) << "Keymaster HAL service is Ready.";
     joinRpcThreadpool();
 
-shutdown:
     // In normal operation, we don't expect the thread pool to shutdown
     LOG(ERROR) << "Keymaster HAL failed to join thread pool.";
-    return -1;
+    return EXIT_FAILURE;
 }
