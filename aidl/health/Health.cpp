@@ -19,6 +19,7 @@
 #include <android/binder_interface_utils.h>
 #include <health-impl/Health.h>
 #include <health/utils.h>
+#include <unistd.h>
 
 #ifndef CHARGER_FORCE_NO_UI
 #define CHARGER_FORCE_NO_UI 0
@@ -39,6 +40,20 @@ using aidl::android::hardware::health::charger::ChargerModeMain;
 static constexpr const char* gInstanceName = "default";
 static constexpr std::string_view gChargerArg{"--charger"};
 
+// Samsung's sec_battery reports current_now and current_avg in mA. Use
+// the fuel gauge's signed microamp readings for both HealthInfo and IHealth.
+// Leave board overrides and BatteryMonitor discovery intact on other kernels.
+static void configureBatteryCurrentPaths(healthd_config& config) {
+    constexpr auto now = "/sys/class/power_supply/battery/batt_current_ua_now";
+    constexpr auto avg = "/sys/class/power_supply/battery/batt_current_ua_avg";
+    if (config.batteryCurrentNowPath.empty() && access(now, R_OK) == 0) {
+        config.batteryCurrentNowPath = now;
+    }
+    if (config.batteryCurrentAvgPath.empty() && access(avg, R_OK) == 0) {
+        config.batteryCurrentAvgPath = avg;
+    }
+}
+
 #if !CHARGER_FORCE_NO_UI
 namespace aidl::android::hardware::health {
 class ChargerCallbackImpl : public ChargerCallback {
@@ -57,6 +72,7 @@ int main(int argc, char** argv) {
     // make a default health service
     auto config = std::make_unique<healthd_config>();
     ::android::hardware::health::InitHealthdConfig(config.get());
+    configureBatteryCurrentPaths(*config);
     auto binder = ndk::SharedRefBase::make<Health>(gInstanceName, std::move(config));
 
     if (argc >= 2 && argv[1] == gChargerArg) {
